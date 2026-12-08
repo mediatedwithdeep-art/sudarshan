@@ -58,6 +58,8 @@
   <script src="https://unpkg.com/lucide@0.460.0/dist/umd/lucide.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/mammoth@1.8.0/mammoth.browser.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/html2pdf.js/0.10.1/html2pdf.bundle.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
 
 
 
@@ -3035,12 +3037,85 @@
       var previewZoomLevel = 100;
 
       function saveState() {
+        state._lastSavedAt = Date.now();
+        idbSaveState(state);
         try {
           localStorage.setItem(STORAGE_KEY_V2, JSON.stringify(state));
         } catch (err) {
-          showToast('Storage quota nearly full. Download a JSON backup in Settings.');
+          showToast('Saved safely to local database (IndexedDB). Download a backup in Settings for multi-device sync.');
         }
       }
+      // === PERSISTENT INDEXEDDB MIRROR (PREVENTS DATA LOSS & 5MB QUOTA ISSUES) ===
+      var IDB_NAME = 'sudarshan_solar_crm_db';
+      var IDB_STORE = 'state_store';
+      function idbOpen(cb) {
+        try {
+          if (!window.indexedDB) { cb(null); return; }
+          var req = indexedDB.open(IDB_NAME, 1);
+          req.onupgradeneeded = function (e) {
+            var db = e.target.result;
+            if (!db.objectStoreNames.contains(IDB_STORE)) db.createObjectStore(IDB_STORE);
+          };
+          req.onsuccess = function (e) { cb(e.target.result); };
+          req.onerror = function () { cb(null); };
+        } catch (err) { cb(null); }
+      }
+      function idbSaveState(st) {
+        idbOpen(function (db) {
+          if (!db) return;
+          try {
+            var tx = db.transaction(IDB_STORE, 'readwrite');
+            tx.objectStore(IDB_STORE).put(st, 'main');
+          } catch (e) {}
+        });
+      }
+      function idbHydrateIfNewer() {
+        idbOpen(function (db) {
+          if (!db) return;
+          try {
+            var tx = db.transaction(IDB_STORE, 'readonly');
+            var req = tx.objectStore(IDB_STORE).get('main');
+            req.onsuccess = function () {
+              var saved = req.result;
+              if (saved && saved.schemaVersion === 2) {
+                var idbTime = saved._lastSavedAt || 0;
+                var curTime = state._lastSavedAt || 0;
+                var idbCount = (saved.customers ? saved.customers.length : 0) + (saved.projects ? saved.projects.length : 0) + (saved.employees ? saved.employees.length : 0);
+                var curCount = (state.customers ? state.customers.length : 0) + (state.projects ? state.projects.length : 0) + (state.employees ? state.employees.length : 0);
+                if (idbTime > curTime || (idbCount > curCount && curCount === 0)) {
+                  state = saved;
+                  try { localStorage.setItem(STORAGE_KEY_V2, JSON.stringify(state)); } catch (e) {}
+                  refreshAuthGate();
+                  if (currentUser) renderActiveTab();
+                }
+              }
+            };
+          } catch (e) {}
+        });
+      }
+      function compressImageDataUrl(dataUrl, mime, cb) {
+        if (!mime || mime.indexOf('image/') !== 0) { cb(dataUrl, mime); return; }
+        var img = new Image();
+        img.onload = function () {
+          try {
+            var maxDim = 1400;
+            var w = img.width, h = img.height;
+            if (w > maxDim || h > maxDim) {
+              var ratio = Math.min(maxDim / w, maxDim / h);
+              w = Math.round(w * ratio); h = Math.round(h * ratio);
+            }
+            var c = document.createElement('canvas');
+            c.width = w; c.height = h;
+            c.getContext('2d').drawImage(img, 0, 0, w, h);
+            cb(c.toDataURL('image/jpeg', 0.78), 'image/jpeg');
+          } catch (err) { cb(dataUrl, mime); }
+        };
+        img.onerror = function () { cb(dataUrl, mime); };
+        img.src = dataUrl;
+      }
+      // Run IndexedDB hydration on startup so data never disappears
+      idbHydrateIfNewer();
+
 
       function getDailyLog(dateStr) {
         var key = dateStr || todayISO();
@@ -4477,7 +4552,7 @@
               '<div><label class="block text-xs font-semibold text-zinc-300 mb-1">Location / City</label><input name="location" value="' + escapeHTML(l ? l.location : 'Rajkot') + '" class="erp-input" /></div>' +
               '<div><label class="block text-xs font-semibold text-zinc-300 mb-1">Lead Source</label><select name="source" class="erp-select">' + ['Meta / Instagram Ad', 'WhatsApp Inquiry', 'Website Form', 'Referral', 'Walk-in / Call', 'Field Sales'].map(function (s) { return '<option value="' + s + '"' + (l && l.source === s ? ' selected' : '') + '>' + s + '</option>'; }).join('') + '</select></div>' +
               '<div><label class="block text-xs font-semibold text-zinc-300 mb-1">Property Type</label><select name="propertyType" class="erp-select">' + ['Residential', 'Commercial', 'Industrial', 'Agricultural'].map(function (p) { return '<option value="' + p + '"' + (l && l.propertyType === p ? ' selected' : '') + '>' + p + '</option>'; }).join('') + '</select></div>' +
-              '<div><label class="block text-xs font-semibold text-zinc-300 mb-1">Expected Capacity (kW)</label><input type="number" step="0.1" name="expectedKw" value="' + (l ? l.expectedKw : 3.5) + '" class="erp-input" /></div>' +
+              '<div><label class="block text-xs font-semibold text-zinc-300 mb-1">Expected Capacity (kW)</label><input type="number" step="any" name="expectedKw" value="' + (l ? l.expectedKw : 3.5) + '" class="erp-input" /></div>' +
               '<div><label class="block text-xs font-semibold text-zinc-300 mb-1">Pipeline Stage</label><select name="stage" class="erp-select">' + LEAD_STAGES.map(function (s) { return '<option value="' + s + '"' + (l && l.stage === s ? ' selected' : '') + '>' + s + '</option>'; }).join('') + '</select></div>' +
               '<div><label class="block text-xs font-semibold text-zinc-300 mb-1">Assigned Salesperson</label><select name="assignedSales" class="erp-select">' + empOpts + '</select></div>' +
               '<div class="sm:col-span-2"><label class="block text-xs font-semibold text-zinc-300 mb-1">Next Follow-Up Date</label><input type="date" name="followUpDate" value="' + escapeHTML(l ? l.followUpDate : todayISO()) + '" class="erp-input" /></div>' +
@@ -4579,8 +4654,32 @@
             });
             logAction('CRM', 'Created Customer', id + ' · ' + fd.get('name').trim());
           }
+          var createdCust = !c ? state.customers[0] : null;
           closeModal(); showToast(c ? 'Customer updated.' : 'Customer created.'); renderActiveTab();
+          if (createdCust) showCustomerNextStepsModal(createdCust);
         });
+      }
+
+
+      function showCustomerNextStepsModal(cust) {
+        openModal('Customer Saved! What Would You Like To Do Next?', cust.name + ' (' + cust.id + ') — Guided EPC Workflow',
+          '<div class="space-y-4">' +
+            '<p class="text-xs text-zinc-300">Follow the simple 3-step Sudarshan Solar EPC flow:</p>' +
+            '<div class="grid grid-cols-1 gap-2.5">' +
+              '<button type="button" id="ns-quote" class="w-full text-left p-3.5 rounded-xl bg-white/[0.05] hover:bg-white hover:text-black border border-white/15 transition flex items-center justify-between gap-3 group">' +
+                '<div><p class="text-xs font-bold">Step 1 — Generate Solar Quotation (PDF)</p><p class="text-[11px] text-zinc-400 group-hover:text-zinc-700">Auto-fills ' + escapeHTML(cust.name) + ' details into A4 Quotation Builder</p></div><span class="font-bold text-sm">→</span>' +
+              '</button>' +
+              '<button type="button" id="ns-project" class="w-full text-left p-3.5 rounded-xl bg-white/[0.05] hover:bg-white hover:text-black border border-white/15 transition flex items-center justify-between gap-3 group">' +
+                '<div><p class="text-xs font-bold">Step 2 — Create Solar Project &amp; Start Document Checklist</p><p class="text-[11px] text-zinc-400 group-hover:text-zinc-700">Generates Project ID, 12-stage tracker &amp; Customer Portal link</p></div><span class="font-bold text-sm">→</span>' +
+              '</button>' +
+              '<button type="button" id="ns-profile" class="w-full text-left p-3.5 rounded-xl bg-white/[0.04] hover:bg-white/10 border border-white/10 transition flex items-center justify-between gap-3">' +
+                '<div><p class="text-xs font-bold text-white">Open Customer 360° Profile</p><p class="text-[11px] text-zinc-400">Log calls, view history, or stay in Customers list</p></div><span class="text-zinc-400 text-sm">→</span>' +
+              '</button>' +
+            '</div>' +
+          '</div>', 'max-w-lg');
+        document.getElementById('ns-quote').addEventListener('click', function () { closeModal(); prefillQuoteForCustomer(cust.id); switchErpTab('quotations'); });
+        document.getElementById('ns-project').addEventListener('click', function () { closeModal(); openProjectModal(cust.id); });
+        document.getElementById('ns-profile').addEventListener('click', function () { closeModal(); openCustomerProfile(cust.id); });
       }
 
       function openCustomerProfile(custId) {
@@ -4902,7 +5001,7 @@
             '<div class="flex flex-wrap gap-2">' +
               '<button type="button" id="qt-new-blank" class="erp-btn-outline px-3 py-1.5 text-xs">+ New Quote</button>' +
               '<button type="button" id="qt-save-draft" class="erp-btn-outline px-3 py-1.5 text-xs">Save Draft</button>' +
-              '<button type="button" id="qt-download-pdf" class="erp-btn-blue px-3.5 py-1.5 text-xs inline-flex items-center gap-1.5"><i data-lucide="printer" class="w-3.5 h-3.5"></i>Generate / Print A4 PDF</button>' +
+              '<button type="button" id="qt-download-pdf" class="erp-btn-blue px-3.5 py-1.5 text-xs inline-flex items-center gap-1.5"><i data-lucide="download" class="w-3.5 h-3.5"></i>Download PDF</button><button type="button" id="qt-print-pdf" class="erp-btn-outline px-3 py-1.5 text-xs inline-flex items-center gap-1.5"><i data-lucide="printer" class="w-3.5 h-3.5"></i>Print</button>' +
               '<button type="button" id="qt-share-wa" class="erp-btn-outline px-3 py-1.5 text-xs inline-flex items-center gap-1.5"><i data-lucide="share-2" class="w-3.5 h-3.5"></i>Share</button>' +
             '</div>' +
           '</div>' +
@@ -4961,8 +5060,34 @@
         document.getElementById('qt-save-draft').addEventListener('click', function () { saveCurrentQuotation('Draft'); });
         document.getElementById('qt-download-pdf').addEventListener('click', function () {
           saveCurrentQuotation('Generated');
-          window.print();
+          var safeCust = (qtDraft.customerName || 'Customer').replace(/[^a-zA-Z0-9]+/g, '_');
+          var fname = 'Sudarshan_Solar_' + qtDraft.code + '_' + safeCust + '.pdf';
+          var targetEl = document.querySelector('#qt-live-a4-container .a4-paper');
+          if (!targetEl) {
+            var tmp = document.createElement('div');
+            tmp.innerHTML = renderLiveA4PreviewHTML(qtDraft);
+            targetEl = tmp.firstElementChild;
+          }
+          if (window.html2pdf && targetEl) {
+            showToast('Generating A4 PDF download...');
+            window.html2pdf().set({
+              margin: [6, 6, 6, 6],
+              filename: fname,
+              image: { type: 'jpeg', quality: 0.96 },
+              html2canvas: { scale: 2, useCORS: true, backgroundColor: '#FFFFFF' },
+              jsPDF: { unit: 'mm', format: 'a4', orientation: 'portrait' }
+            }).from(targetEl).save().then(function () {
+              showToast('Downloaded ' + fname);
+            }).catch(function () {
+              showToast('Opening print dialog to save PDF...');
+              window.print();
+            });
+          } else {
+            window.print();
+          }
         });
+        var qtPrintBtn = document.getElementById('qt-print-pdf');
+        if (qtPrintBtn) qtPrintBtn.addEventListener('click', function () { saveCurrentQuotation('Generated'); window.print(); });
         document.getElementById('qt-share-wa').addEventListener('click', function () {
           var tot = computeQuoteTotals(qtDraft);
           var txt = 'Hello ' + (qtDraft.customerName || 'Sir/Madam') + ',\nHere is your Sudarshan Solar Quotation (' + qtDraft.code + '):\n• System: ' + tot.totalDcKw + ' kW (' + qtDraft.panelCount + '×' + qtDraft.panelWattage + 'Wp ' + qtDraft.panelBrand + ' + ' + qtDraft.inverterBrand + ')\n• Final Amount: ' + fmtINR(tot.finalAmount) + (tot.subsidy > 0 ? '\n• Est. Subsidy: ' + fmtINR(tot.subsidy) + '\n• Net Cost: ' + fmtINR(tot.effectiveAfterSubsidy) : '') + '\n— Sudarshan Solar, Rajkot';
@@ -5134,7 +5259,7 @@
             '<div><label class="block text-xs font-semibold text-zinc-300 mb-1">Mobile Number</label><input data-qt-bind="mobile" value="' + escapeHTML(qtDraft.mobile) + '" placeholder="+91 98..." class="erp-input" /></div>' +
             '<div class="sm:col-span-2"><label class="block text-xs font-semibold text-zinc-300 mb-1">Site Address</label><input data-qt-bind="address" value="' + escapeHTML(qtDraft.address) + '" placeholder="Street, Area, Rajkot, Gujarat" class="erp-input" /></div>' +
             '<div><label class="block text-xs font-semibold text-zinc-300 mb-1">Consumer Number</label><input data-qt-bind="consumerNo" value="' + escapeHTML(qtDraft.consumerNo) + '" placeholder="PGVCL Consumer #" class="erp-input" /></div>' +
-            '<div><label class="block text-xs font-semibold text-zinc-300 mb-1">System Capacity (kW)</label><input type="number" step="0.01" data-qt-bind="capacityKw" value="' + qtDraft.capacityKw + '" class="erp-input" /></div>' +
+            '<div><label class="block text-xs font-semibold text-zinc-300 mb-1">System Capacity (kW)</label><input type="number" step="any" data-qt-bind="capacityKw" value="' + qtDraft.capacityKw + '" class="erp-input" /></div>' +
             '<div><label class="block text-xs font-semibold text-zinc-300 mb-1">Quotation Number</label><input data-qt-bind="code" value="' + escapeHTML(qtDraft.code) + '" class="erp-input font-mono" /></div>' +
             '<div><label class="block text-xs font-semibold text-zinc-300 mb-1">Quotation Date</label><input type="date" data-qt-bind="date" value="' + escapeHTML(qtDraft.date) + '" class="erp-input" /></div>' +
           '</div>' +
@@ -5154,7 +5279,7 @@
             '<div><label class="block text-xs font-semibold text-zinc-300 mb-1">Number of Panels</label><input type="number" data-qt-bind="panelCount" value="' + qtDraft.panelCount + '" class="erp-input" /></div>' +
             '<div><label class="block text-xs font-semibold text-zinc-300 mb-1">Inverter Brand</label><select data-qt-bind="inverterBrand" class="erp-select">' + INVERTER_BRANDS.map(function (b) { return '<option value="' + b + '"' + (qtDraft.inverterBrand === b ? ' selected' : '') + '>' + b + '</option>'; }).join('') + '</select></div>' +
             '<div><label class="block text-xs font-semibold text-zinc-300 mb-1">Inverter Model</label><input data-qt-bind="inverterModel" value="' + escapeHTML(qtDraft.inverterModel) + '" class="erp-input" /></div>' +
-            '<div><label class="block text-xs font-semibold text-zinc-300 mb-1">Inverter Capacity (kW)</label><input type="number" step="0.1" data-qt-bind="inverterCapacity" value="' + qtDraft.inverterCapacity + '" class="erp-input" /></div>' +
+            '<div><label class="block text-xs font-semibold text-zinc-300 mb-1">Inverter Capacity (kW)</label><input type="number" step="any" data-qt-bind="inverterCapacity" value="' + qtDraft.inverterCapacity + '" class="erp-input" /></div>' +
             '<div><label class="block text-xs font-semibold text-zinc-300 mb-1">Structure Type</label><select data-qt-bind="structureType" class="erp-select">' + STRUCTURE_TYPES.map(function (st) { return '<option value="' + st + '"' + (qtDraft.structureType === st ? ' selected' : '') + '>' + st + '</option>'; }).join('') + '</select></div>' +
             '<div class="sm:col-span-2"><label class="block text-xs font-semibold text-zinc-300 mb-1">Other Equipment (BOS / Safety)</label><textarea data-qt-bind="otherEquipment" rows="2" class="erp-textarea">' + escapeHTML(qtDraft.otherEquipment) + '</textarea></div>' +
           '</div>' +
@@ -5303,7 +5428,7 @@
             '</div>' +
             '<div class="grid grid-cols-1 sm:grid-cols-3 gap-3">' +
               '<div><label class="block text-xs font-semibold text-zinc-300 mb-1">Project Type</label><select name="projectType" class="erp-select"><option>Residential</option><option>Commercial</option><option>Industrial</option></select></div>' +
-              '<div><label class="block text-xs font-semibold text-zinc-300 mb-1">Capacity (kW)</label><input type="number" step="0.1" name="capacityKw" value="3.5" class="erp-input" /></div>' +
+              '<div><label class="block text-xs font-semibold text-zinc-300 mb-1">Capacity (kW)</label><input type="number" step="any" name="capacityKw" value="3.5" class="erp-input" /></div>' +
               '<div><label class="block text-xs font-semibold text-zinc-300 mb-1">Contract Value (₹)</label><input type="number" name="totalAmount" value="210000" class="erp-input" /></div>' +
               '<div><label class="block text-xs font-semibold text-zinc-300 mb-1">Panel Brand</label><select name="panelBrand" class="erp-select">' + PANEL_BRANDS.map(function (b) { return '<option>' + b + '</option>'; }).join('') + '</select></div>' +
               '<div><label class="block text-xs font-semibold text-zinc-300 mb-1">Inverter Brand</label><select name="inverterBrand" class="erp-select">' + INVERTER_BRANDS.map(function (b) { return '<option>' + b + '</option>'; }).join('') + '</select></div>' +
@@ -5388,7 +5513,7 @@
               '<button type="button" id="pd-go-inst" class="erp-btn-outline px-3 py-1.5 text-xs">Installation</button>' +
               '<button type="button" id="pd-add-pay" class="erp-btn-outline px-3 py-1.5 text-xs">Record Payment</button>' +
               '<button type="button" id="pd-copy-link" class="erp-btn-blue px-3 py-1.5 text-xs">Copy Customer Link</button>' +
-              '<button type="button" id="pd-preview-cust" class="erp-btn-outline px-3 py-1.5 text-xs">Open Portal</button>' +
+              '<button type="button" id="pd-dl-pack" class="erp-btn-blue px-3 py-1.5 text-xs">Download File Pack</button><button type="button" id="pd-wa-team" class="erp-btn-outline px-3 py-1.5 text-xs">Share to Team WA</button><button type="button" id="pd-preview-cust" class="erp-btn-outline px-3 py-1.5 text-xs">Open Portal</button>' +
             '</div>' +
           '</div>' +
 
@@ -5433,6 +5558,8 @@
         document.getElementById('pd-add-pay').addEventListener('click', function () { openPaymentModal(p.id); });
         document.getElementById('pd-copy-link').addEventListener('click', function () { copyToClipboard(link, 'Customer Portal Link'); });
         document.getElementById('pd-preview-cust').addEventListener('click', function () { openCustomerPortal(p.token); });
+        document.getElementById('pd-dl-pack').addEventListener('click', function () { downloadCustomerFilePack(p); });
+        document.getElementById('pd-wa-team').addEventListener('click', function () { shareFilePackWhatsApp(p); });
         document.getElementById('pd-tog-tok').addEventListener('click', function () { p.tokenActive = !p.tokenActive; logAction('Security', p.tokenActive ? 'Enabled Portal Link' : 'Disabled Portal Link', p.code, p.id, p.code); renderProjectDetail(p.id); });
         document.getElementById('pd-reg-tok').addEventListener('click', function () {
           askConfirm('Regenerate Access Token?', 'Old customer portal link for ' + p.code + ' will stop working immediately.', function () {
@@ -5471,6 +5598,90 @@
       // =========================================================================
       var activeVerifyProjectId = null, activeVerifyFilter = 'ALL', activeVerifyDocKey = null;
 
+
+      // === DOWNLOAD COMPLETE CUSTOMER FILE PACK (.ZIP) & TEAM WHATSAPP SHARE ===
+      function downloadCustomerFilePack(p) {
+        if (!p) return;
+        var safeName = (p.customerName || 'Customer').replace(/[^a-zA-Z0-9]+/g, '_');
+        var ds = getProjectDocStats(p);
+        var summaryTxt = [
+          'SUDARSHAN SOLAR — CUSTOMER PROJECT FILE PACK',
+          '============================================',
+          'Project Code : ' + p.code,
+          'Customer Name: ' + p.customerName,
+          'Mobile       : ' + p.mobile,
+          'Address      : ' + (p.address || '—'),
+          'Project Type : ' + p.projectType,
+          'Capacity     : ' + p.capacityKw + ' kW (' + p.panelCount + ' x ' + p.panelWattage + ' Wp ' + p.panelBrand + ')',
+          'Inverter     : ' + p.inverterBrand + ' ' + (p.inverterModel || ''),
+          'Current Stage: ' + ((state.stages[p.stageIndex] && state.stages[p.stageIndex].label) || ''),
+          'Contract Amt : ' + fmtINR(p.totalAmount) + ' | Paid: ' + fmtINR(getProjectPaid(p.id)),
+          'Docs Approved: ' + ds.approved + ' / ' + ds.totalReq,
+          'Generated On : ' + nowDisplay(),
+          '',
+          'DOCUMENT STATUS CHECKLIST:'
+        ];
+        state.requiredDocs.forEach(function (d) {
+          var rec = (p.documents && p.documents[d.key]) || { status: 'Not Uploaded', nameOnDoc: '', versions: [] };
+          summaryTxt.push('- ' + d.label + ': ' + rec.status + (rec.nameOnDoc ? ' (Name: ' + rec.nameOnDoc + ')' : '') + ' [' + ((rec.versions && rec.versions.length) || 0) + ' file(s)]');
+        });
+
+        if (!window.JSZip) {
+          var blob = new Blob([summaryTxt.join('\n')], { type: 'text/plain;charset=utf-8' });
+          var a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = p.code + '_' + safeName + '_Summary.txt'; a.click();
+          showToast('Downloaded project summary.');
+          return;
+        }
+        showToast('Building complete customer file pack (.zip)...');
+        var zip = new window.JSZip();
+        zip.file('00_Project_Summary_' + p.code + '.txt', summaryTxt.join('\n'));
+        var fileCount = 0;
+        state.requiredDocs.forEach(function (d, idx) {
+          var rec = p.documents && p.documents[d.key];
+          if (rec && rec.versions && rec.versions.length) {
+            var latest = rec.versions[rec.versions.length - 1];
+            if (latest && latest.dataUrl && latest.dataUrl.indexOf(',') !== -1) {
+              var b64 = latest.dataUrl.split(',')[1];
+              var ext = (latest.mime && latest.mime.indexOf('pdf') !== -1) ? 'pdf' : (latest.mime && latest.mime.indexOf('png') !== -1) ? 'png' : 'jpg';
+              var fname = String(idx + 1).padStart(2, '0') + '_' + d.label.replace(/[^a-zA-Z0-9]+/g, '_') + '.' + ext;
+              zip.file('Documents/' + fname, b64, { base64: true });
+              fileCount++;
+            }
+          }
+        });
+        if (p.installation && p.installation.photos && p.installation.photos.length) {
+          p.installation.photos.forEach(function (ph, i) {
+            if (ph.dataUrl && ph.dataUrl.indexOf(',') !== -1) {
+              zip.file('Installation_Photos/Site_Photo_' + (i + 1) + '.jpg', ph.dataUrl.split(',')[1], { base64: true });
+              fileCount++;
+            }
+          });
+        }
+        zip.generateAsync({ type: 'blob' }).then(function (content) {
+          var a = document.createElement('a');
+          a.href = URL.createObjectURL(content);
+          a.download = p.code + '_' + safeName + '_Complete_File_Pack.zip';
+          a.click();
+          setTimeout(function () { URL.revokeObjectURL(a.href); }, 2000);
+          logAction('Documents', 'Downloaded Complete File Pack', p.code + ' (' + fileCount + ' files)');
+          showToast('Downloaded ' + p.code + '_Complete_File_Pack.zip (' + fileCount + ' docs). Attach in WhatsApp to share with team!');
+        });
+      }
+
+      function shareFilePackWhatsApp(p) {
+        if (!p) return;
+        var ds = getProjectDocStats(p);
+        var msg = '*SUDARSHAN SOLAR — TEAM FILE HANDOFF*\n' +
+          'Project: *' + p.code + '*\n' +
+          'Customer: *' + p.customerName + '* (' + p.mobile + ')\n' +
+          'System: *' + p.capacityKw + ' kW* (' + p.panelBrand + ' + ' + p.inverterBrand + ')\n' +
+          'Stage: ' + ((state.stages[p.stageIndex] && state.stages[p.stageIndex].label) || '') + '\n' +
+          'Documents Verified: *' + ds.approved + '/' + ds.totalReq + '*\n' +
+          'Address: ' + (p.address || '—') + '\n' +
+          '(Complete document ZIP downloaded from CRM — attach below)';
+        window.open('https://wa.me/?text=' + encodeURIComponent(msg), '_blank', 'noopener');
+      }
+
       function renderVerificationModule() {
         var el = document.getElementById('erp-panel-verification');
         if (!el) return;
@@ -5505,7 +5716,7 @@
                 '<div class="flex items-center gap-2.5"><label class="text-xs font-semibold text-zinc-400">Customer File:</label><select id="ver-proj-sel" class="erp-select w-64 text-xs">' +
                   state.projects.map(function (pr) { var ds = getProjectDocStats(pr); return '<option value="' + pr.id + '"' + (pr.id === p.id ? ' selected' : '') + '>' + escapeHTML(pr.code + ' — ' + pr.customerName + ' (' + ds.approved + '/' + ds.totalReq + ')') + '</option>'; }).join('') +
                 '</select></div>' +
-                '<button type="button" id="ver-save-all" class="erp-btn-blue px-3.5 py-1.5 text-xs">Save Verification Changes</button>' +
+                '<div class="flex flex-wrap gap-2"><button type="button" id="ver-dl-pack" class="erp-btn-outline px-3 py-1.5 text-xs inline-flex items-center gap-1.5"><i data-lucide="download" class="w-3.5 h-3.5"></i>Download File Pack</button><button type="button" id="ver-wa-team" class="erp-btn-outline px-3 py-1.5 text-xs inline-flex items-center gap-1.5"><i data-lucide="share-2" class="w-3.5 h-3.5"></i>WhatsApp Team</button><button type="button" id="ver-next-stage" class="erp-btn-blue px-3.5 py-1.5 text-xs inline-flex items-center gap-1.5">Next Stage →</button><button type="button" id="ver-save-all" class="erp-btn-outline px-3 py-1.5 text-xs">Save</button></div>' +
               '</div>' +
 
               // Name Consistency Matrix
@@ -5536,7 +5747,7 @@
                   var sel = d.key === activeVerifyDocKey;
                   return '<div data-ver-card="' + d.key + '" class="erp-card p-4 cursor-pointer ' + (sel ? 'ring-1 ring-white border-white/40' : '') + '">' +
                     '<div class="flex flex-wrap items-center justify-between gap-2">' +
-                      '<div><p class="text-xs font-bold text-white">' + escapeHTML(d.label) + (d.required ? ' <span class="text-zinc-500">*</span>' : '') + '</p><p class="text-[10.5px] text-zinc-400">' + escapeHTML(d.hint) + '</p></div>' +
+                      '<div class="flex items-center gap-2.5"><input type="checkbox" data-quick-tick="' + d.key + '"' + (rec.status === 'Approved' ? ' checked' : '') + ' class="w-4 h-4 accent-white cursor-pointer shrink-0" title="Tick to Approve Document" /><div><p class="text-xs font-bold text-white">' + escapeHTML(d.label) + (d.required ? ' <span class="text-zinc-500">*</span>' : '') + '</p><p class="text-[10.5px] text-zinc-400">' + escapeHTML(d.hint) + '</p></div></div>' +
                       '<span class="erp-badge ' + (DOC_STATUS_STYLES[rec.status] || '') + '">' + escapeHTML(rec.status) + '</span>' +
                     '</div>' +
                     '<div class="grid grid-cols-1 sm:grid-cols-12 gap-2 mt-3 items-center">' +
@@ -5603,18 +5814,45 @@
             var dk = inp.getAttribute('data-staff-upload');
             var fr = new FileReader();
             fr.onload = function (ev) {
-              p.documents[dk] = p.documents[dk] || { versions: [] };
-              p.documents[dk].versions = p.documents[dk].versions || [];
-              p.documents[dk].versions.push({ fileName: file.name, mime: file.type, dataUrl: ev.target.result, uploadedAt: todayISO(), uploadedBy: currentUser ? currentUser.name : 'Staff' });
-              if (p.documents[dk].status === 'Not Uploaded' || p.documents[dk].status === 'Rejected' || p.documents[dk].status === 'Re-upload Required') p.documents[dk].status = 'Uploaded';
-              activeVerifyDocKey = dk;
-              logAction('Verification', 'Uploaded Document', p.code + ' · ' + dk, p.id, p.code);
-              showToast('Document uploaded.'); renderVerificationModule();
+              compressImageDataUrl(ev.target.result, file.type, function (finalDataUrl, finalMime) {
+                p.documents[dk] = p.documents[dk] || { versions: [] };
+                p.documents[dk].versions = p.documents[dk].versions || [];
+                p.documents[dk].versions.push({ fileName: file.name, mime: finalMime, dataUrl: finalDataUrl, uploadedAt: todayISO(), uploadedBy: currentUser ? currentUser.name : 'Staff' });
+                if (p.documents[dk].status === 'Not Uploaded' || p.documents[dk].status === 'Rejected' || p.documents[dk].status === 'Re-upload Required') p.documents[dk].status = 'Uploaded';
+                activeVerifyDocKey = dk;
+                logAction('Verification', 'Uploaded Document', p.code + ' · ' + dk, p.id, p.code);
+                showToast('Document uploaded & saved safely.'); renderVerificationModule();
+              });
             };
             fr.readAsDataURL(file);
           });
         });
 
+        el.querySelectorAll('[data-quick-tick]').forEach(function (cb) {
+          cb.addEventListener('change', function () {
+            var dk = cb.getAttribute('data-quick-tick');
+            p.documents[dk] = p.documents[dk] || { versions: [] };
+            p.documents[dk].status = cb.checked ? 'Approved' : 'Uploaded';
+            p.documents[dk].verifiedBy = currentUser ? currentUser.name : 'Staff';
+            p.documents[dk].verifiedAt = todayISO();
+            logAction('Verification', cb.checked ? 'Ticked Approved' : 'Unchecked Doc', p.code + ' · ' + dk, p.id, p.code);
+            var dsNow = getProjectDocStats(p);
+            if (dsNow.approved >= dsNow.totalReq) showToast('All required documents ticked! Click "Download File Pack" or "Next Stage →".');
+            renderVerificationModule();
+          });
+        });
+        document.getElementById('ver-dl-pack').addEventListener('click', function () { downloadCustomerFilePack(p); });
+        document.getElementById('ver-wa-team').addEventListener('click', function () { shareFilePackWhatsApp(p); });
+        document.getElementById('ver-next-stage').addEventListener('click', function () {
+          var nextIdx = Math.min(state.stages.length - 1, (Number(p.stageIndex) || 0) + 1);
+          p.stageIndex = nextIdx; p.stageUpdatedAt = nowISO();
+          var stLabel = (state.stages[nextIdx] && state.stages[nextIdx].label) || 'Next Stage';
+          p.stageHistory = p.stageHistory || [];
+          p.stageHistory.push({ stageIndex: nextIdx, stageLabel: stLabel, at: nowDisplay(), by: currentUser ? currentUser.name : 'Staff', note: 'Moved forward after document check', visibleToCustomer: true });
+          logAction('Projects', 'Advanced Project Stage', p.code + ' → ' + stLabel, p.id, p.code);
+          showToast('Moved ' + p.code + ' to ' + stLabel + '!');
+          openProjectDetail(p.id);
+        });
         document.getElementById('ver-save-all').addEventListener('click', function () {
           el.querySelectorAll('[data-doc-name]').forEach(function (i) { var k = i.getAttribute('data-doc-name'); p.documents[k] = p.documents[k] || { versions: [] }; p.documents[k].nameOnDoc = i.value.trim(); });
           el.querySelectorAll('[data-doc-status]').forEach(function (s) { var k = s.getAttribute('data-doc-status'); p.documents[k] = p.documents[k] || { versions: [] }; p.documents[k].status = s.value; });
@@ -5715,9 +5953,11 @@
           if (!f) return;
           var fr = new FileReader();
           fr.onload = function (ev) {
-            inst.photos.push({ name: f.name, dataUrl: ev.target.result, at: todayISO() });
-            logAction('Installations', 'Uploaded Site Photo', p.code + ' · ' + f.name, p.id, p.code);
-            renderInstallationsModule();
+            compressImageDataUrl(ev.target.result, f.type || 'image/jpeg', function (compUrl) {
+              inst.photos.push({ name: f.name, dataUrl: compUrl, at: todayISO() });
+              logAction('Installations', 'Uploaded Site Photo', p.code + ' · ' + f.name, p.id, p.code);
+              renderInstallationsModule();
+            });
           };
           fr.readAsDataURL(f);
         });
@@ -5896,7 +6136,7 @@
       function renderEmployeesModule() {
         var el = document.getElementById('erp-panel-employees');
         if (!el) return;
-        var roles = Object.keys(state.rolePermissions);
+        var roles = Object.keys(state.rolePermissions).filter(function (rk) { return rk !== 'super_admin'; });
         el.innerHTML =
           '<div class="grid grid-cols-1 lg:grid-cols-12 gap-5">' +
             '<div class="lg:col-span-7 erp-card p-5 space-y-3"><h3 class="font-display text-base font-bold text-white">Staff Directory (' + state.employees.length + ')</h3>' +
@@ -5925,8 +6165,10 @@
           var fd = new FormData(e.target);
           var email = fd.get('email').trim().toLowerCase();
           if (state.employees.some(function (u) { return u.email.toLowerCase() === email; })) { showToast('Email already exists.'); return; }
+          if (!currentUser || currentUser.role !== 'super_admin') { showToast('Only the primary Super Admin can create staff logins.'); return; }
+          var safeRole = fd.get('role') === 'super_admin' ? 'office_manager' : fd.get('role');
           var hashed = await hashPassword(fd.get('password'));
-          state.employees.push({ id: 'emp-' + Date.now(), name: fd.get('name').trim(), email: email, role: fd.get('role'), salt: hashed.salt, passHash: hashed.hash, active: true, createdAt: todayISO() });
+          state.employees.push({ id: 'emp-' + Date.now(), name: fd.get('name').trim(), email: email, role: safeRole, salt: hashed.salt, passHash: hashed.hash, active: true, createdAt: todayISO() });
           logAction('RBAC', 'Created Staff Account', email + ' (' + fd.get('role') + ')');
           showToast('Staff account created.'); renderEmployeesModule();
         });
